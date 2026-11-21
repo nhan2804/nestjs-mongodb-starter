@@ -1051,8 +1051,24 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
 
     const records = await this.model.find(filter).populate('citizen');
 
-    // Sort records neatly by Village -> index / idx -> fullName
+    // Sort records by citizen.rawData.idxFull (a-z)
     records.sort((a: any, b: any) => {
+      const idxFullA = String(a.citizen?.rawData?.idxFull || '').trim();
+      const idxFullB = String(b.citizen?.rawData?.idxFull || '').trim();
+
+      if (idxFullA && idxFullB) {
+        const cmp = idxFullA.localeCompare(idxFullB, 'vi', {
+          numeric: true,
+          sensitivity: 'base',
+        });
+        if (cmp !== 0) return cmp;
+      } else if (idxFullA && !idxFullB) {
+        return -1;
+      } else if (!idxFullA && idxFullB) {
+        return 1;
+      }
+
+      // Fallback nếu không có idxFull hoặc idxFull giống nhau
       const vA = a.village || a.citizen?.village || '';
       const vB = b.village || b.citizen?.village || '';
       const vComp = vA.localeCompare(vB, 'vi');
@@ -1093,7 +1109,8 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
       }
 
       const citizen = rec.citizen || {};
-      const stt = citizen.idx ?? citizen.index ?? (i + 1);
+      const stt =
+        citizen.rawData?.idxFull ?? citizen.idx ?? citizen.index ?? (i + 1);
       const recVillage = rec.village || citizen.village || 'Chua_ro';
       const fullName = citizen.fullName || citizen._id || 'Cong_dan';
 
