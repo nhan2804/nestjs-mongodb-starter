@@ -55,6 +55,19 @@ export class ExamRecordsController {
     res.send(buffer);
   }
 
+  @Post('count-export-photos')
+  async countExportPhotos(@Body() body: any) {
+    return this.examRecordsService.countExportPhotos(body);
+  }
+
+  @Post('export-photos-zip')
+  async exportPhotosZip(
+    @Body() body: any,
+    @Res() res: Response,
+  ) {
+    return this.examRecordsService.streamPhotosZip(body, res);
+  }
+
   @Get('photos/deleted')
   getAllDeletedPhotos(@Query('sessionId') sessionId?: string) {
     return this.examRecordsService.getDeletedPhotos(undefined, sessionId);

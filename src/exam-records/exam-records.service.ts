@@ -927,6 +927,234 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     return Buffer.from(buffer);
   }
 
+  // --- EXPORT PHOTOS ZIP ---
+
+  async countExportPhotos(body: any): Promise<{
+    totalExportable: number;
+    totalInputCccds: number;
+    matchedCccds: string[];
+    missingCccds: string[];
+  }> {
+    const { sessionId, scheduledDate, village, cccds, scope } = body;
+
+    const filter: any = {};
+    if (sessionId && Types.ObjectId.isValid(sessionId)) {
+      filter.sessionId = new Types.ObjectId(sessionId);
+    }
+
+    if (scope !== 'all_session') {
+      if (scheduledDate && scheduledDate !== 'all') {
+        filter.scheduledDate = scheduledDate;
+      }
+      if (village && village !== 'all') {
+        filter.village = village;
+      }
+    }
+
+    // Chỉ lấy record có ít nhất 1 ảnh chưa bị xóa
+    filter.photos = { $elemMatch: { deletedAt: null } };
+
+    // Lọc theo CCCD nếu người dùng nhập
+    let targetCccds: string[] = [];
+    if (Array.isArray(cccds)) {
+      targetCccds = Array.from(
+        new Set(cccds.map((c: any) => String(c).trim()).filter(Boolean)),
+      );
+    } else if (typeof cccds === 'string') {
+      targetCccds = Array.from(
+        new Set(
+          cccds
+            .split(/[\r\n,]+/)
+            .map((c: string) => c.trim())
+            .filter(Boolean),
+        ),
+      );
+    }
+
+    if (targetCccds.length > 0) {
+      filter.citizenId = { $in: targetCccds };
+    }
+
+    const records = await this.model
+      .find(filter)
+      .select('citizenId photos')
+      .lean();
+
+    const matchedCccds: string[] = [];
+    for (const rec of records) {
+      const activePhotos = ((rec as any).photos || []).filter(
+        (p: any) => !p.deletedAt,
+      );
+      if (activePhotos.length === 0) continue;
+
+      const primaryPhoto =
+        activePhotos.find((p: any) => p.isPrimary) || activePhotos[0];
+      if (!primaryPhoto || !primaryPhoto.path) continue;
+
+      const fullPath = path.resolve(this.storageRoot, primaryPhoto.path);
+      if (fs.existsSync(fullPath)) {
+        matchedCccds.push(String((rec as any).citizenId));
+      }
+    }
+
+    const matchedSet = new Set(matchedCccds);
+    const missingCccds = targetCccds.filter((c) => !matchedSet.has(c));
+
+    return {
+      totalExportable: matchedCccds.length,
+      totalInputCccds: targetCccds.length,
+      matchedCccds,
+      missingCccds,
+    };
+  }
+
+  async streamPhotosZip(body: any, res: any): Promise<void> {
+    const { sessionId, scheduledDate, village, cccds, scope } = body;
+
+    const filter: any = {};
+    if (sessionId && Types.ObjectId.isValid(sessionId)) {
+      filter.sessionId = new Types.ObjectId(sessionId);
+    }
+
+    if (scope !== 'all_session') {
+      if (scheduledDate && scheduledDate !== 'all') {
+        filter.scheduledDate = scheduledDate;
+      }
+      if (village && village !== 'all') {
+        filter.village = village;
+      }
+    }
+
+    // Only records with at least 1 active photo
+    filter.photos = { $elemMatch: { deletedAt: null } };
+
+    // CCCD filter (if user provided text in textarea)
+    let targetCccds: string[] = [];
+    if (Array.isArray(cccds)) {
+      targetCccds = Array.from(
+        new Set(cccds.map((c: any) => String(c).trim()).filter(Boolean)),
+      );
+    } else if (typeof cccds === 'string') {
+      targetCccds = Array.from(
+        new Set(
+          cccds
+            .split(/[\r\n,]+/)
+            .map((c: string) => c.trim())
+            .filter(Boolean),
+        ),
+      );
+    }
+
+    if (targetCccds.length > 0) {
+      filter.citizenId = { $in: targetCccds };
+    }
+
+    const records = await this.model.find(filter).populate('citizen');
+
+    // Sort records neatly by Village -> index / idx -> fullName
+    records.sort((a: any, b: any) => {
+      const vA = a.village || a.citizen?.village || '';
+      const vB = b.village || b.citizen?.village || '';
+      const vComp = vA.localeCompare(vB, 'vi');
+      if (vComp !== 0) return vComp;
+
+      const idxA = a.citizen?.index ?? a.citizen?.idx ?? 999999;
+      const idxB = b.citizen?.index ?? b.citizen?.idx ?? 999999;
+      if (idxA !== idxB) return idxA - idxB;
+
+      return (a.citizen?.fullName || '').localeCompare(
+        b.citizen?.fullName || '',
+        'vi',
+      );
+    });
+
+    const cleanPart = (str: any) =>
+      String(str || '')
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .trim();
+
+    const photoItems: { filePath: string; entryName: string }[] = [];
+    const usedNames = new Set<string>();
+
+    for (let i = 0; i < records.length; i++) {
+      const rec: any = records[i];
+      const activePhotos = (rec.photos || []).filter((p: any) => !p.deletedAt);
+      if (activePhotos.length === 0) continue;
+
+      const primaryPhoto =
+        activePhotos.find((p: any) => p.isPrimary) || activePhotos[0];
+      const fullPath = path.resolve(this.storageRoot, primaryPhoto.path);
+
+      if (!fs.existsSync(fullPath)) {
+        this.logger.warn(
+          `Tệp ảnh không tồn tại trên ổ đĩa cho ảnh ${primaryPhoto.id} tại ${fullPath}`,
+        );
+        continue;
+      }
+
+      const citizen = rec.citizen || {};
+      const stt = citizen.idx ?? citizen.index ?? (i + 1);
+      const recVillage = rec.village || citizen.village || 'Chua_ro';
+      const fullName = citizen.fullName || citizen._id || 'Cong_dan';
+
+      const ext =
+        path.extname(primaryPhoto.path) ||
+        path.extname(primaryPhoto.fileName) ||
+        '.jpg';
+
+      const baseName = `${cleanPart(stt)} - ${cleanPart(recVillage)} - ${cleanPart(fullName)}`;
+      let finalName = `${baseName}${ext}`;
+      let counter = 1;
+      while (usedNames.has(finalName.toLowerCase())) {
+        finalName = `${baseName} (${counter})${ext}`;
+        counter++;
+      }
+      usedNames.add(finalName.toLowerCase());
+
+      photoItems.push({
+        filePath: fullPath,
+        entryName: finalName,
+      });
+    }
+
+    if (photoItems.length === 0) {
+      throw new BadRequestException(
+        targetCccds.length > 0
+          ? 'Không tìm thấy ảnh của các công dân theo danh sách CCCD đã nhập.'
+          : 'Không tìm thấy hồ sơ nào có ảnh để xuất file ZIP.',
+      );
+    }
+
+    const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const zipFileName = `Anh_cong_dan_${dateStr}.zip`;
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${zipFileName}"; filename*=UTF-8''${encodeURIComponent(zipFileName)}`,
+    );
+
+    const archiver = require('archiver');
+    const archive = archiver('zip', {
+      zlib: { level: 6 },
+    });
+
+    archive.on('error', (err: any) => {
+      this.logger.error(`Zip archive error: ${err.message}`);
+      if (!res.headersSent) {
+        res.status(500).send({ message: 'Lỗi nén file ZIP' });
+      }
+    });
+
+    archive.pipe(res);
+
+    for (const item of photoItems) {
+      archive.file(item.filePath, { name: item.entryName });
+    }
+
+    await archive.finalize();
+  }
+
   // --- LIST WITH SEARCH & FILTERS ---
 
   async findRecords(query: any) {
