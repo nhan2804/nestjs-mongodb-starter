@@ -10,6 +10,8 @@ import {
   ExamRecord,
   ExamRecordDocument,
   ExamPhoto,
+  CitizenDocumentPhoto,
+  TattooPhoto,
 } from './entities/exam-records.entity';
 import { UpdateHealthExamDto } from './dto/update-health-exam.dto';
 import { InjectModel } from '@nestjs/mongoose';
@@ -68,7 +70,7 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
 
   async updateAttendance(
     id: string,
-    arrived: boolean,
+    payload: { arrived?: boolean; atStation?: boolean },
     user?: any,
   ): Promise<ExamRecordDocument> {
     const record = await this.model.findById(id).populate('citizen');
@@ -78,49 +80,55 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
 
     const operatorName = user?.fullName || user?.username || 'Cán bộ điểm danh';
     const operatorId = user?._id?.toString() || user?.sub || 'operator';
-    const beforeAttendance = { ...record.attendance };
+    const beforeAttendance = record.attendance
+      ? JSON.parse(JSON.stringify(record.attendance))
+      : {};
 
-    if (arrived) {
-      // Do not overwrite original check-in timestamp if already arrived
-      const arrivedAt =
-        record.attendance?.arrived && record.attendance?.arrivedAt
-          ? record.attendance.arrivedAt
-          : new Date();
+    const current = {
+      arrived: !!record.attendance?.arrived,
+      arrivedAt: record.attendance?.arrivedAt || null,
+      arrivedBy: record.attendance?.arrivedBy || null,
+      atStation: !!record.attendance?.atStation,
+      atStationAt: record.attendance?.atStationAt || null,
+      atStationBy: record.attendance?.atStationBy || null,
+    };
 
-      record.attendance = {
-        arrived: true,
-        arrivedAt,
-        arrivedBy: record.attendance?.arrivedBy || operatorName,
-      };
+    const actionsToLog: AuditAction[] = [];
 
-      await record.save();
+    if (typeof payload.arrived === 'boolean') {
+      if (payload.arrived) {
+        current.arrived = true;
+        current.arrivedAt = current.arrivedAt || new Date();
+        current.arrivedBy = current.arrivedBy || operatorName;
+        actionsToLog.push(AuditAction.ATTENDANCE_CHECK_IN);
+      } else {
+        current.arrived = false;
+        current.arrivedAt = null;
+        current.arrivedBy = null;
+        actionsToLog.push(AuditAction.ATTENDANCE_UNDO);
+      }
+    }
 
+    if (typeof payload.atStation === 'boolean') {
+      if (payload.atStation) {
+        current.atStation = true;
+        current.atStationAt = current.atStationAt || new Date();
+        current.atStationBy = current.atStationBy || operatorName;
+        actionsToLog.push(AuditAction.ATTENDANCE_AT_STATION);
+      } else {
+        current.atStation = false;
+        current.atStationAt = null;
+        current.atStationBy = null;
+        actionsToLog.push(AuditAction.ATTENDANCE_AT_STATION_UNDO);
+      }
+    }
+
+    record.attendance = current;
+    await record.save();
+
+    for (const action of actionsToLog) {
       await this.auditLogsService.logAction({
-        action: AuditAction.ATTENDANCE_CHECK_IN,
-        entityType: 'exam_record',
-        entityId: id,
-        actorId: operatorId,
-        actorName: operatorName,
-        before: beforeAttendance,
-        after: record.attendance,
-        metadata: {
-          citizenId: record.citizenId,
-          village: record.village,
-          scheduledDate: record.scheduledDate,
-        },
-      });
-    } else {
-      // Undo attendance
-      record.attendance = {
-        arrived: false,
-        arrivedAt: null,
-        arrivedBy: null,
-      };
-
-      await record.save();
-
-      await this.auditLogsService.logAction({
-        action: AuditAction.ATTENDANCE_UNDO,
+        action,
         entityType: 'exam_record',
         entityId: id,
         actorId: operatorId,
@@ -136,6 +144,644 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     }
 
     return record;
+  }
+
+  // --- CITIZEN SELF-UPLOAD PORTAL ---
+
+  private readonly allowedDocCategories = new Set([
+    'self_cccd_front',
+    'self_cccd_back',
+    'father_cccd_front',
+    'father_cccd_back',
+    'mother_cccd_front',
+    'mother_cccd_back',
+    'degree_secondary',
+    'degree_highschool',
+    'degree_college',
+    'degree_other',
+  ]);
+
+  private formatSelfUploadResponse(record: any) {
+    const plain = record.toObject ? record.toObject() : record;
+    const citizen = plain.citizen || {};
+    const session = plain.sessionId || {};
+    const activeDocs = (plain.citizenDocuments || []).filter(
+      (d: any) => !d.deletedAt,
+    );
+
+    return {
+      recordId: plain._id,
+      cccd: plain.citizenId,
+      citizen: {
+        _id: citizen._id || plain.citizenId,
+        fullName: citizen.fullName || '',
+        birthDate: citizen.birthDate || '',
+        village: plain.village || citizen.village || '',
+        address: citizen.address || '',
+        idx: citizen.idx ?? citizen.index ?? null,
+      },
+      session: {
+        _id: session?._id || plain.sessionId,
+        name: session?.name || '',
+        phase: session?.phase || '',
+        serviceType: session?.serviceType || '',
+        year: session?.year || null,
+      },
+      scheduledDate: plain.scheduledDate || '',
+      citizenNote: plain.citizenNote || '',
+      citizenDocuments: activeDocs,
+      citizenUpload: plain.citizenUpload || {
+        hasUploaded: false,
+        lastUploadedAt: null,
+        checked: false,
+        checkedAt: null,
+        checkedBy: null,
+      },
+    };
+  }
+
+  async lookupCitizenForSelfUpload(cccd: string) {
+    const cleanCccd = (cccd || '').trim();
+    if (!cleanCccd) {
+      throw new BadRequestException('Vui lòng nhập số CCCD');
+    }
+
+    // Prefer active session first
+    const activeSession = await this.sessionModel
+      .findOne({ isActive: true })
+      .sort({ updatedAt: -1 });
+
+    let record: any = null;
+    if (activeSession) {
+      record = await this.model
+        .findOne({ citizenId: cleanCccd, sessionId: activeSession._id })
+        .populate('citizen')
+        .populate('sessionId');
+    }
+
+    if (!record) {
+      record = await this.model
+        .findOne({ citizenId: cleanCccd })
+        .sort({ createdAt: -1 })
+        .populate('citizen')
+        .populate('sessionId');
+    }
+
+    if (!record) {
+      throw new NotFoundException(
+        'Không tìm thấy thông tin công dân với số CCCD này trong đợt khám hiện tại. Vui lòng kiểm tra lại số CCCD.',
+      );
+    }
+
+    return this.formatSelfUploadResponse(record);
+  }
+
+  async uploadCitizenDocument(
+    recordId: string,
+    file: Express.Multer.File,
+    body: {
+      cccd?: string;
+      category?: string;
+      slotKey?: string;
+      customLabel?: string;
+    },
+  ) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('Không tìm thấy tệp ảnh tải lên');
+    }
+
+    const record = await this.model
+      .findById(recordId)
+      .populate('citizen')
+      .populate('sessionId');
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const cleanCccd = (body.cccd || '').trim();
+    if (!cleanCccd || record.citizenId !== cleanCccd) {
+      throw new BadRequestException('Số CCCD không khớp với hồ sơ');
+    }
+
+    const category = (body.category || '').trim();
+    if (!this.allowedDocCategories.has(category)) {
+      throw new BadRequestException('Loại giấy tờ không hợp lệ');
+    }
+
+    const slotKey =
+      category === 'degree_other'
+        ? (body.slotKey || 'degree_other_1').trim()
+        : category;
+    const customLabel = (body.customLabel || '').trim();
+
+    const session: any = record.sessionId || {};
+    let processedBuffer: Buffer;
+    try {
+      processedBuffer = await sharp(file.buffer)
+        .rotate()
+        .jpeg({ quality: 85, mozjpeg: true })
+        .toBuffer();
+    } catch (err) {
+      throw new BadRequestException(
+        `Tệp hình ảnh không hợp lệ hoặc bị lỗi giải mã: ${err.message}`,
+      );
+    }
+
+    const photoId = crypto.randomBytes(8).toString('hex');
+    const year = session.year || new Date().getFullYear();
+    const phase = session.phase || 'preliminary';
+    const serviceType = session.serviceType || 'military';
+    const sessionIdStr = session._id
+      ? session._id.toString()
+      : String(record.sessionId);
+    const cccd = record.citizenId;
+
+    const relDir = path.posix.join(
+      'uploads',
+      `${year}`,
+      `${phase}`,
+      `${serviceType}`,
+      sessionIdStr,
+      cccd,
+      'docs',
+    );
+    const relPath = path.posix.join(relDir, `${photoId}.jpg`);
+    const fullDir = path.join(this.storageRoot, relDir);
+    const fullPath = path.join(this.storageRoot, relPath);
+
+    this.ensureDir(fullDir);
+
+    try {
+      await fs.promises.writeFile(fullPath, processedBuffer);
+    } catch (err) {
+      this.logger.error(
+        `Failed to write citizen doc photo to disk: ${err.message}`,
+      );
+      throw new InternalServerErrorException(
+        'Lỗi lưu trữ ảnh vào ổ đĩa cục bộ',
+      );
+    }
+
+    if (!Array.isArray(record.citizenDocuments)) {
+      record.citizenDocuments = [];
+    }
+
+    // Insert new photo and make it primary for this slotKey
+    for (const doc of record.citizenDocuments) {
+      if (!doc.deletedAt && doc.slotKey === slotKey) {
+        doc.isPrimary = false;
+        if (category === 'degree_other' && customLabel) {
+          doc.customLabel = customLabel;
+        }
+      }
+    }
+
+    const newDocPhoto: CitizenDocumentPhoto = {
+      id: photoId,
+      category,
+      slotKey,
+      customLabel: category === 'degree_other' ? customLabel : '',
+      fileName: file.originalname || `${photoId}.jpg`,
+      path: relPath,
+      isPrimary: true,
+      uploadedAt: new Date(),
+      deletedAt: null,
+    };
+
+    record.citizenDocuments.push(newDocPhoto);
+    record.citizenUpload = {
+      hasUploaded: true,
+      lastUploadedAt: new Date(),
+      checked: false,
+      checkedAt: null,
+      checkedBy: null,
+    };
+
+    try {
+      await record.save();
+    } catch (err) {
+      try {
+        await fs.promises.unlink(fullPath);
+      } catch (e) {}
+      throw new InternalServerErrorException(
+        'Lỗi lưu thông tin ảnh vào cơ sở dữ liệu',
+      );
+    }
+
+    const citizenName = (record as any).citizen?.fullName || cccd;
+    await this.auditLogsService.logAction({
+      action: AuditAction.CITIZEN_DOC_UPLOAD,
+      entityType: 'exam_record',
+      entityId: recordId,
+      actorId: cccd,
+      actorName: `Thanh niên: ${citizenName}`,
+      after: newDocPhoto,
+      metadata: {
+        photoId,
+        category,
+        slotKey,
+        customLabel,
+        citizenId: cccd,
+      },
+    });
+
+    return {
+      photo: newDocPhoto,
+      data: this.formatSelfUploadResponse(record),
+    };
+  }
+
+  async setPrimaryCitizenDocument(
+    recordId: string,
+    photoId: string,
+    cccd?: string,
+    user?: any,
+  ) {
+    const record = await this.model
+      .findById(recordId)
+      .populate('citizen')
+      .populate('sessionId');
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    // If called from public portal (no user), verify CCCD
+    if (!user) {
+      const cleanCccd = (cccd || '').trim();
+      if (!cleanCccd || record.citizenId !== cleanCccd) {
+        throw new BadRequestException('Số CCCD không khớp với hồ sơ');
+      }
+    }
+
+    const target = (record.citizenDocuments || []).find(
+      (d) => d.id === photoId && !d.deletedAt,
+    );
+    if (!target) {
+      throw new NotFoundException('Không tìm thấy ảnh hồ sơ để đặt làm ảnh chính');
+    }
+
+    for (const doc of record.citizenDocuments) {
+      if (!doc.deletedAt && doc.slotKey === target.slotKey) {
+        doc.isPrimary = doc.id === photoId;
+      }
+    }
+
+    await record.save();
+
+    const actorName = user
+      ? user?.fullName || user?.username || 'Cán bộ'
+      : `Thanh niên: ${(record as any).citizen?.fullName || record.citizenId}`;
+    const actorId = user
+      ? user?._id?.toString() || user?.sub || 'operator'
+      : record.citizenId;
+
+    await this.auditLogsService.logAction({
+      action: AuditAction.CITIZEN_DOC_SET_PRIMARY,
+      entityType: 'exam_record',
+      entityId: recordId,
+      actorId,
+      actorName,
+      metadata: {
+        photoId,
+        slotKey: target.slotKey,
+        citizenId: record.citizenId,
+      },
+    });
+
+    return this.formatSelfUploadResponse(record);
+  }
+
+  async updateCitizenSlotLabel(
+    recordId: string,
+    body: { cccd: string; slotKey: string; customLabel: string },
+  ) {
+    const record = await this.model
+      .findById(recordId)
+      .populate('citizen')
+      .populate('sessionId');
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const cleanCccd = (body.cccd || '').trim();
+    if (!cleanCccd || record.citizenId !== cleanCccd) {
+      throw new BadRequestException('Số CCCD không khớp với hồ sơ');
+    }
+
+    const slotKey = (body.slotKey || '').trim();
+    const customLabel = (body.customLabel || '').trim();
+
+    for (const doc of record.citizenDocuments || []) {
+      if (!doc.deletedAt && doc.slotKey === slotKey) {
+        doc.customLabel = customLabel;
+      }
+    }
+
+    await record.save();
+    return this.formatSelfUploadResponse(record);
+  }
+
+  async updateCitizenSelfNote(
+    recordId: string,
+    body: { cccd: string; citizenNote: string },
+  ) {
+    const record = await this.model
+      .findById(recordId)
+      .populate('citizen')
+      .populate('sessionId');
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const cleanCccd = (body.cccd || '').trim();
+    if (!cleanCccd || record.citizenId !== cleanCccd) {
+      throw new BadRequestException('Số CCCD không khớp với hồ sơ');
+    }
+
+    const beforeNote = record.citizenNote || '';
+    record.citizenNote = (body.citizenNote || '').trim();
+    record.citizenUpload = {
+      hasUploaded: true,
+      lastUploadedAt: new Date(),
+      checked: false,
+      checkedAt: null,
+      checkedBy: null,
+    };
+
+    await record.save();
+
+    const citizenName = (record as any).citizen?.fullName || record.citizenId;
+    await this.auditLogsService.logAction({
+      action: AuditAction.CITIZEN_NOTE_UPDATE,
+      entityType: 'exam_record',
+      entityId: recordId,
+      actorId: record.citizenId,
+      actorName: `Thanh niên: ${citizenName}`,
+      before: { citizenNote: beforeNote },
+      after: { citizenNote: record.citizenNote },
+      metadata: {
+        citizenId: record.citizenId,
+      },
+    });
+
+    return this.formatSelfUploadResponse(record);
+  }
+
+  async getCitizenDocumentFilePath(
+    recordId: string,
+    photoId: string,
+  ): Promise<string> {
+    const record = await this.model.findById(recordId);
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const docPhoto = (record.citizenDocuments || []).find(
+      (d) => d.id === photoId,
+    );
+    if (!docPhoto || !docPhoto.path) {
+      throw new NotFoundException('Không tìm thấy ảnh hồ sơ');
+    }
+
+    const fullPath = path.resolve(this.storageRoot, docPhoto.path);
+    if (!fullPath.startsWith(this.storageRoot)) {
+      throw new BadRequestException('Đường dẫn ảnh không hợp lệ');
+    }
+
+    if (!fs.existsSync(fullPath)) {
+      throw new NotFoundException('Tệp ảnh vật lý không tồn tại trên ổ đĩa');
+    }
+
+    return fullPath;
+  }
+
+  async updateCitizenUploadCheck(
+    recordId: string,
+    checked: boolean,
+    user?: any,
+  ): Promise<ExamRecordDocument> {
+    const record = await this.model.findById(recordId).populate('citizen');
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const operatorName = user?.fullName || user?.username || 'Cán bộ quản trị';
+    const operatorId = user?._id?.toString() || user?.sub || 'admin';
+    const before = record.citizenUpload
+      ? JSON.parse(JSON.stringify(record.citizenUpload))
+      : null;
+
+    record.citizenUpload = {
+      hasUploaded:
+        record.citizenUpload?.hasUploaded ||
+        (record.citizenDocuments || []).some((d) => !d.deletedAt) ||
+        !!record.citizenNote,
+      lastUploadedAt: record.citizenUpload?.lastUploadedAt || null,
+      checked: !!checked,
+      checkedAt: checked ? new Date() : null,
+      checkedBy: checked ? operatorName : null,
+    };
+
+    await record.save();
+
+    await this.auditLogsService.logAction({
+      action: AuditAction.CITIZEN_UPLOAD_CHECK,
+      entityType: 'exam_record',
+      entityId: recordId,
+      actorId: operatorId,
+      actorName: operatorName,
+      before,
+      after: record.citizenUpload,
+      metadata: {
+        citizenId: record.citizenId,
+        checked: !!checked,
+      },
+    });
+
+    return record;
+  }
+
+  // --- TATTOO PHOTOS MANAGEMENT (ADMIN) ---
+
+  async uploadTattooPhoto(
+    recordId: string,
+    file: Express.Multer.File,
+    body: { slotIndex?: number | string; label?: string },
+    user?: any,
+  ): Promise<{ photo: TattooPhoto; record: ExamRecordDocument }> {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('Không tìm thấy tệp ảnh tải lên');
+    }
+
+    const record = await this.model.findById(recordId);
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const session = await this.sessionModel.findById(record.sessionId);
+    if (!session) {
+      throw new NotFoundException('Không tìm thấy phiên khám liên kết');
+    }
+
+    let processedBuffer: Buffer;
+    try {
+      processedBuffer = await sharp(file.buffer)
+        .rotate()
+        .jpeg({ quality: 85, mozjpeg: true })
+        .toBuffer();
+    } catch (err) {
+      throw new BadRequestException(
+        `Tệp hình ảnh không hợp lệ hoặc bị lỗi giải mã: ${err.message}`,
+      );
+    }
+
+    const photoId = crypto.randomBytes(8).toString('hex');
+    const year = session.year || new Date().getFullYear();
+    const phase = session.phase || 'preliminary';
+    const serviceType = session.serviceType || 'military';
+    const sessionId = session._id.toString();
+    const cccd = record.citizenId;
+
+    const relDir = path.posix.join(
+      'uploads',
+      `${year}`,
+      `${phase}`,
+      `${serviceType}`,
+      sessionId,
+      cccd,
+      'tattoos',
+    );
+    const relPath = path.posix.join(relDir, `${photoId}.jpg`);
+    const fullDir = path.join(this.storageRoot, relDir);
+    const fullPath = path.join(this.storageRoot, relPath);
+
+    this.ensureDir(fullDir);
+
+    try {
+      await fs.promises.writeFile(fullPath, processedBuffer);
+    } catch (err) {
+      this.logger.error(`Failed to write tattoo photo to disk: ${err.message}`);
+      throw new InternalServerErrorException(
+        'Lỗi lưu trữ ảnh hình xăm vào ổ đĩa cục bộ',
+      );
+    }
+
+    const operatorName = user?.fullName || user?.username || 'Cán bộ quản trị';
+    const operatorId = user?._id?.toString() || user?.sub || 'admin';
+    const slotNum = Number(body?.slotIndex) || 1;
+    const label = (body?.label || '').trim() || `Hình xăm ${slotNum}`;
+
+    if (!Array.isArray(record.tattooPhotos)) {
+      record.tattooPhotos = [];
+    }
+
+    const newTattooPhoto: TattooPhoto = {
+      id: photoId,
+      slotIndex: slotNum,
+      label,
+      fileName: file.originalname || `${photoId}.jpg`,
+      path: relPath,
+      capturedAt: new Date(),
+      capturedBy: operatorName,
+      deletedAt: null,
+      deletedBy: null,
+    };
+
+    record.tattooPhotos.push(newTattooPhoto);
+
+    try {
+      await record.save();
+    } catch (err) {
+      try {
+        await fs.promises.unlink(fullPath);
+      } catch (e) {}
+      throw new InternalServerErrorException(
+        'Lỗi lưu thông tin ảnh hình xăm vào cơ sở dữ liệu',
+      );
+    }
+
+    await this.auditLogsService.logAction({
+      action: AuditAction.TATTOO_PHOTO_UPLOAD,
+      entityType: 'exam_record',
+      entityId: recordId,
+      actorId: operatorId,
+      actorName: operatorName,
+      after: newTattooPhoto,
+      metadata: {
+        photoId,
+        slotIndex: slotNum,
+        label,
+        citizenId: record.citizenId,
+      },
+    });
+
+    return { photo: newTattooPhoto, record };
+  }
+
+  async deleteTattooPhoto(
+    recordId: string,
+    photoId: string,
+    user?: any,
+  ): Promise<ExamRecordDocument> {
+    const record = await this.model.findById(recordId);
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const photo = (record.tattooPhotos || []).find(
+      (p) => p.id === photoId && !p.deletedAt,
+    );
+    if (!photo) {
+      throw new NotFoundException('Không tìm thấy ảnh hình xăm cần xóa');
+    }
+
+    const operatorName = user?.fullName || user?.username || 'Cán bộ quản trị';
+    const operatorId = user?._id?.toString() || user?.sub || 'admin';
+
+    photo.deletedAt = new Date();
+    photo.deletedBy = operatorName;
+
+    await record.save();
+
+    await this.auditLogsService.logAction({
+      action: AuditAction.TATTOO_PHOTO_DELETE,
+      entityType: 'exam_record',
+      entityId: recordId,
+      actorId: operatorId,
+      actorName: operatorName,
+      metadata: {
+        photoId,
+        citizenId: record.citizenId,
+      },
+    });
+
+    return record;
+  }
+
+  async getTattooPhotoFilePath(
+    recordId: string,
+    photoId: string,
+  ): Promise<string> {
+    const record = await this.model.findById(recordId);
+    if (!record) {
+      throw new NotFoundException('Không tìm thấy hồ sơ khám');
+    }
+
+    const photo = (record.tattooPhotos || []).find((p) => p.id === photoId);
+    if (!photo || !photo.path) {
+      throw new NotFoundException('Không tìm thấy ảnh hình xăm');
+    }
+
+    const fullPath = path.resolve(this.storageRoot, photo.path);
+    if (!fullPath.startsWith(this.storageRoot)) {
+      throw new BadRequestException('Đường dẫn ảnh không hợp lệ');
+    }
+
+    if (!fs.existsSync(fullPath)) {
+      throw new NotFoundException('Tệp ảnh vật lý không tồn tại trên ổ đĩa');
+    }
+
+    return fullPath;
   }
 
   // --- NOTE MANAGEMENT ---
@@ -675,25 +1321,43 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     const records = await this.model.find(matchFilter, {
       attendance: 1,
       photos: 1,
+      tattooPhotos: 1,
       healthExam: 1,
+      citizenUpload: 1,
+      citizenDocuments: 1,
     });
 
     let totalCitizens = records.length;
     let arrivedCount = 0;
+    let atStationCount = 0;
     let photographedCount = 0;
     let totalPhotos = 0;
+    let tattooCount = 0;
+    let totalTattooPhotos = 0;
     let qualifiedCount = 0;
     let disqualifiedCount = 0;
     let examinedHealthCount = 0;
+    let citizenUploadedCount = 0;
+    let citizenCheckedCount = 0;
+    let citizenUncheckedCount = 0;
+    let latestCitizenUploadAt: Date | null = null;
 
     for (const r of records) {
       if (r.attendance?.arrived) {
         arrivedCount++;
       }
+      if (r.attendance?.atStation) {
+        atStationCount++;
+      }
       const activePhotos = (r.photos || []).filter((p) => !p.deletedAt);
       if (activePhotos.length > 0) {
         photographedCount++;
         totalPhotos += activePhotos.length;
+      }
+      const activeTattoos = (r.tattooPhotos || []).filter((p) => !p.deletedAt);
+      if (activeTattoos.length > 0) {
+        tattooCount++;
+        totalTattooPhotos += activeTattoos.length;
       }
       if (r.healthExam?.isQualified === true) {
         qualifiedCount++;
@@ -702,19 +1366,48 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
         disqualifiedCount++;
         examinedHealthCount++;
       }
+
+      const activeDocs = (r.citizenDocuments || []).filter((d) => !d.deletedAt);
+      const hasCitizenUpload =
+        !!r.citizenUpload?.hasUploaded || activeDocs.length > 0;
+      if (hasCitizenUpload) {
+        citizenUploadedCount++;
+        if (r.citizenUpload?.checked) {
+          citizenCheckedCount++;
+        } else {
+          citizenUncheckedCount++;
+        }
+        if (r.citizenUpload?.lastUploadedAt) {
+          const ts = new Date(r.citizenUpload.lastUploadedAt);
+          if (!latestCitizenUploadAt || ts > latestCitizenUploadAt) {
+            latestCitizenUploadAt = ts;
+          }
+        }
+      }
     }
 
     return {
       totalCitizens,
       arrivedCount,
       notArrivedCount: totalCitizens - arrivedCount,
+      atStationCount,
+      notAtStationCount: totalCitizens - atStationCount,
       photographedCount,
       notPhotographedCount: totalCitizens - photographedCount,
       totalPhotos,
+      tattooCount,
+      noTattooCount: totalCitizens - tattooCount,
+      totalTattooPhotos,
       qualifiedCount,
       disqualifiedCount,
       examinedHealthCount,
       notExaminedHealthCount: totalCitizens - examinedHealthCount,
+      citizenUploadedCount,
+      citizenCheckedCount,
+      citizenUncheckedCount,
+      latestCitizenUploadAt: latestCitizenUploadAt
+        ? latestCitizenUploadAt.toISOString()
+        : null,
       distinctDates,
       distinctVillages,
     };
@@ -1204,6 +1897,10 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
       filter['attendance.arrived'] = true;
     } else if (status === 'not_arrived') {
       filter['attendance.arrived'] = false;
+    } else if (status === 'at_station') {
+      filter['attendance.atStation'] = true;
+    } else if (status === 'not_at_station') {
+      filter['attendance.atStation'] = { $ne: true };
     } else if (status === 'photographed') {
       filter.photos = { $elemMatch: { deletedAt: null } };
     } else if (status === 'not_photographed') {
@@ -1223,6 +1920,22 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     } else if (status === 'not_examined_health') {
       filter['healthExam.isQualified'] = { $ne: true };
       filter['healthExam.isDisqualified'] = { $ne: true };
+    } else if (status === 'citizen_uploaded') {
+      filter['citizenUpload.hasUploaded'] = true;
+    } else if (status === 'citizen_unchecked') {
+      filter['citizenUpload.hasUploaded'] = true;
+      filter['citizenUpload.checked'] = { $ne: true };
+    } else if (status === 'citizen_checked') {
+      filter['citizenUpload.hasUploaded'] = true;
+      filter['citizenUpload.checked'] = true;
+    } else if (status === 'has_tattoo') {
+      filter.tattooPhotos = { $elemMatch: { deletedAt: null } };
+    } else if (status === 'no_tattoo') {
+      filter.$or = [
+        { tattooPhotos: { $size: 0 } },
+        { tattooPhotos: { $exists: false } },
+        { tattooPhotos: { $not: { $elemMatch: { deletedAt: null } } } },
+      ];
     }
 
     // Search query on Citizen
@@ -1276,6 +1989,12 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
         plain.activePhotos.find((photo: any) => photo.isPrimary) ||
         plain.activePhotos[0] ||
         null;
+      plain.activeCitizenDocuments = (plain.citizenDocuments || []).filter(
+        (d: any) => !d.deletedAt,
+      );
+      plain.activeTattooPhotos = (plain.tattooPhotos || []).filter(
+        (t: any) => !t.deletedAt,
+      );
       return plain;
     });
 
@@ -1309,6 +2028,12 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
       plain.activePhotos.find((photo: any) => photo.isPrimary) ||
       plain.activePhotos[0] ||
       null;
+    plain.activeCitizenDocuments = (plain.citizenDocuments || []).filter(
+      (d: any) => !d.deletedAt,
+    );
+    plain.activeTattooPhotos = (plain.tattooPhotos || []).filter(
+      (t: any) => !t.deletedAt,
+    );
     return plain;
   }
 }

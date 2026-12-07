@@ -73,6 +73,96 @@ export class ExamRecordsController {
     return this.examRecordsService.getDeletedPhotos(undefined, sessionId);
   }
 
+  // --- PUBLIC CITIZEN SELF-UPLOAD ENDPOINTS ---
+  @Public()
+  @Get('self-upload/lookup')
+  lookupCitizenSelfUpload(@Query('cccd') cccd: string) {
+    return this.examRecordsService.lookupCitizenForSelfUpload(cccd);
+  }
+
+  @Public()
+  @UseInterceptors(FileInterceptor('file'))
+  @Post('self-upload/:recordId/photos')
+  uploadCitizenDocument(
+    @Param('recordId') recordId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body()
+    body: {
+      cccd?: string;
+      category?: string;
+      slotKey?: string;
+      customLabel?: string;
+    },
+  ) {
+    return this.examRecordsService.uploadCitizenDocument(recordId, file, body);
+  }
+
+  @Public()
+  @Patch('self-upload/:recordId/photos/:photoId/primary')
+  setPrimaryCitizenDocumentPublic(
+    @Param('recordId') recordId: string,
+    @Param('photoId') photoId: string,
+    @Body('cccd') cccd: string,
+  ) {
+    return this.examRecordsService.setPrimaryCitizenDocument(
+      recordId,
+      photoId,
+      cccd,
+    );
+  }
+
+  @Public()
+  @Patch('self-upload/:recordId/slot-label')
+  updateCitizenSlotLabel(
+    @Param('recordId') recordId: string,
+    @Body() body: { cccd: string; slotKey: string; customLabel: string },
+  ) {
+    return this.examRecordsService.updateCitizenSlotLabel(recordId, body);
+  }
+
+  @Public()
+  @Patch('self-upload/:recordId/note')
+  updateCitizenSelfNote(
+    @Param('recordId') recordId: string,
+    @Body() body: { cccd: string; citizenNote: string },
+  ) {
+    return this.examRecordsService.updateCitizenSelfNote(recordId, body);
+  }
+
+  @Public()
+  @Get(':id/citizen-documents/:photoId')
+  async serveCitizenDocumentPhoto(
+    @Param('id') id: string,
+    @Param('photoId') photoId: string,
+    @Res() res: Response,
+  ) {
+    const filePath = await this.examRecordsService.getCitizenDocumentFilePath(
+      id,
+      photoId,
+    );
+    res.sendFile(filePath, {
+      etag: false,
+      lastModified: false,
+    });
+  }
+
+  @Public()
+  @Get(':id/tattoo-photos/:photoId')
+  async serveTattooPhoto(
+    @Param('id') id: string,
+    @Param('photoId') photoId: string,
+    @Res() res: Response,
+  ) {
+    const filePath = await this.examRecordsService.getTattooPhotoFilePath(
+      id,
+      photoId,
+    );
+    res.sendFile(filePath, {
+      etag: false,
+      lastModified: false,
+    });
+  }
+
   @Get()
   findAll(@Query() query: any) {
     return this.examRecordsService.findRecords(query);
@@ -123,10 +213,33 @@ export class ExamRecordsController {
   @Patch(':id/attendance')
   updateAttendance(
     @Param('id') id: string,
-    @Body('arrived') arrived: boolean,
+    @Body() body: { arrived?: boolean; atStation?: boolean },
     @UserLoggin() user: any,
   ) {
-    return this.examRecordsService.updateAttendance(id, arrived, user);
+    return this.examRecordsService.updateAttendance(id, body, user);
+  }
+
+  @Patch(':id/citizen-upload-check')
+  updateCitizenUploadCheck(
+    @Param('id') id: string,
+    @Body('checked') checked: boolean,
+    @UserLoggin() user: any,
+  ) {
+    return this.examRecordsService.updateCitizenUploadCheck(id, checked, user);
+  }
+
+  @Patch(':id/citizen-documents/:photoId/primary')
+  setPrimaryCitizenDocumentAdmin(
+    @Param('id') id: string,
+    @Param('photoId') photoId: string,
+    @UserLoggin() user: any,
+  ) {
+    return this.examRecordsService.setPrimaryCitizenDocument(
+      id,
+      photoId,
+      undefined,
+      user,
+    );
   }
 
   @Patch(':id/note')
@@ -145,6 +258,26 @@ export class ExamRecordsController {
     @UserLoggin() user: any,
   ) {
     return this.examRecordsService.updateHealthExam(id, dto, user);
+  }
+
+  @UseInterceptors(FileInterceptor('file'))
+  @Post(':id/tattoo-photos')
+  uploadTattooPhoto(
+    @Param('id') id: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body() body: { slotIndex?: number | string; label?: string },
+    @UserLoggin() user: any,
+  ) {
+    return this.examRecordsService.uploadTattooPhoto(id, file, body, user);
+  }
+
+  @Delete(':id/tattoo-photos/:photoId')
+  deleteTattooPhoto(
+    @Param('id') id: string,
+    @Param('photoId') photoId: string,
+    @UserLoggin() user: any,
+  ) {
+    return this.examRecordsService.deleteTattooPhoto(id, photoId, user);
   }
 
   @UseInterceptors(FileInterceptor('file'))
