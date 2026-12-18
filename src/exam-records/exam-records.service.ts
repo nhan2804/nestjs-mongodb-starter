@@ -1620,15 +1620,25 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     return Buffer.from(buffer);
   }
 
-  // --- EXPORT PHOTOS ZIP ---
+  // --- EXPORT PHOTOS ZIP (EXAM & TATTOO) ---
 
   async countExportPhotos(body: any): Promise<{
     totalExportable: number;
+    totalCitizensMatched: number;
     totalInputCccds: number;
     matchedCccds: string[];
     missingCccds: string[];
   }> {
-    const { sessionId, scheduledDate, village, cccds, scope } = body;
+    const {
+      sessionId,
+      scheduledDate,
+      village,
+      cccds,
+      scope,
+      photoType = 'exam',
+    } = body;
+
+    const isTattoo = photoType === 'tattoo';
 
     const filter: any = {};
     if (sessionId && Types.ObjectId.isValid(sessionId)) {
@@ -1644,8 +1654,12 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
       }
     }
 
-    // Chỉ lấy record có ít nhất 1 ảnh chưa bị xóa
-    filter.photos = { $elemMatch: { deletedAt: null } };
+    // Chỉ lấy record có ít nhất 1 ảnh chưa bị xóa theo loại ảnh đã chọn
+    if (isTattoo) {
+      filter.tattooPhotos = { $elemMatch: { deletedAt: null } };
+    } else {
+      filter.photos = { $elemMatch: { deletedAt: null } };
+    }
 
     // Lọc theo CCCD nếu người dùng nhập
     let targetCccds: string[] = [];
@@ -1670,23 +1684,43 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
 
     const records = await this.model
       .find(filter)
-      .select('citizenId photos')
+      .select(isTattoo ? 'citizenId tattooPhotos' : 'citizenId photos')
       .lean();
 
     const matchedCccds: string[] = [];
+    let totalExportable = 0;
+
     for (const rec of records) {
-      const activePhotos = ((rec as any).photos || []).filter(
-        (p: any) => !p.deletedAt,
-      );
-      if (activePhotos.length === 0) continue;
+      if (isTattoo) {
+        const activeTattoos = ((rec as any).tattooPhotos || []).filter(
+          (p: any) => !p.deletedAt && p.path,
+        );
+        let validCount = 0;
+        for (const tp of activeTattoos) {
+          const fullPath = path.resolve(this.storageRoot, tp.path);
+          if (fs.existsSync(fullPath)) {
+            validCount++;
+          }
+        }
+        if (validCount > 0) {
+          matchedCccds.push(String((rec as any).citizenId));
+          totalExportable += validCount;
+        }
+      } else {
+        const activePhotos = ((rec as any).photos || []).filter(
+          (p: any) => !p.deletedAt,
+        );
+        if (activePhotos.length === 0) continue;
 
-      const primaryPhoto =
-        activePhotos.find((p: any) => p.isPrimary) || activePhotos[0];
-      if (!primaryPhoto || !primaryPhoto.path) continue;
+        const primaryPhoto =
+          activePhotos.find((p: any) => p.isPrimary) || activePhotos[0];
+        if (!primaryPhoto || !primaryPhoto.path) continue;
 
-      const fullPath = path.resolve(this.storageRoot, primaryPhoto.path);
-      if (fs.existsSync(fullPath)) {
-        matchedCccds.push(String((rec as any).citizenId));
+        const fullPath = path.resolve(this.storageRoot, primaryPhoto.path);
+        if (fs.existsSync(fullPath)) {
+          matchedCccds.push(String((rec as any).citizenId));
+          totalExportable++;
+        }
       }
     }
 
@@ -1694,7 +1728,8 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     const missingCccds = targetCccds.filter((c) => !matchedSet.has(c));
 
     return {
-      totalExportable: matchedCccds.length,
+      totalExportable,
+      totalCitizensMatched: matchedCccds.length,
       totalInputCccds: targetCccds.length,
       matchedCccds,
       missingCccds,
@@ -1702,7 +1737,17 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
   }
 
   async streamPhotosZip(body: any, res: any): Promise<void> {
-    const { sessionId, scheduledDate, village, cccds, scope } = body;
+    const {
+      sessionId,
+      scheduledDate,
+      village,
+      cccds,
+      scope,
+      photoType = 'exam',
+      fileNameTemplate,
+    } = body;
+
+    const isTattoo = photoType === 'tattoo';
 
     const filter: any = {};
     if (sessionId && Types.ObjectId.isValid(sessionId)) {
@@ -1718,8 +1763,12 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
       }
     }
 
-    // Only records with at least 1 active photo
-    filter.photos = { $elemMatch: { deletedAt: null } };
+    // Only records with at least 1 active photo of selected type
+    if (isTattoo) {
+      filter.tattooPhotos = { $elemMatch: { deletedAt: null } };
+    } else {
+      filter.photos = { $elemMatch: { deletedAt: null } };
+    }
 
     // CCCD filter (if user provided text in textarea)
     let targetCccds: string[] = [];
@@ -1778,65 +1827,157 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
     });
 
     const cleanPart = (str: any) =>
-      String(str || '')
+      String(str ?? '')
         .replace(/[\\/:*?"<>|]/g, '_')
         .trim();
+
+    const defaultTemplate = isTattoo
+      ? '{stt} - {village} - {fullName} - {label}'
+      : '{stt} - {village} - {fullName}';
+    const activeTemplate =
+      typeof fileNameTemplate === 'string' && fileNameTemplate.trim()
+        ? fileNameTemplate.trim()
+        : defaultTemplate;
+
+    const renderBaseName = (vars: Record<string, any>) => {
+      const rendered = activeTemplate
+        .replace(/\{stt\}/gi, cleanPart(vars.stt))
+        .replace(/\{village\}/gi, cleanPart(vars.village))
+        .replace(/\{fullName\}/gi, cleanPart(vars.fullName))
+        .replace(/\{cccd\}/gi, cleanPart(vars.cccd))
+        .replace(/\{birthDate\}/gi, cleanPart(vars.birthDate))
+        .replace(/\{date\}/gi, cleanPart(vars.date))
+        .replace(/\{label\}/gi, cleanPart(vars.label))
+        .replace(/\{photoIndex\}/gi, cleanPart(vars.photoIndex));
+      const sanitized = cleanPart(rendered).replace(/\s+/g, ' ').trim();
+      return sanitized || cleanPart(vars.cccd) || 'photo';
+    };
 
     const photoItems: { filePath: string; entryName: string }[] = [];
     const usedNames = new Set<string>();
 
     for (let i = 0; i < records.length; i++) {
       const rec: any = records[i];
-      const activePhotos = (rec.photos || []).filter((p: any) => !p.deletedAt);
-      if (activePhotos.length === 0) continue;
-
-      const primaryPhoto =
-        activePhotos.find((p: any) => p.isPrimary) || activePhotos[0];
-      const fullPath = path.resolve(this.storageRoot, primaryPhoto.path);
-
-      if (!fs.existsSync(fullPath)) {
-        this.logger.warn(
-          `Tệp ảnh không tồn tại trên ổ đĩa cho ảnh ${primaryPhoto.id} tại ${fullPath}`,
-        );
-        continue;
-      }
-
       const citizen = rec.citizen || {};
       const stt =
-        citizen.rawData?.idxFull ?? citizen.idx ?? citizen.index ?? (i + 1);
+        citizen.rawData?.idxFull ?? citizen.idx ?? citizen.index ?? i + 1;
       const recVillage = rec.village || citizen.village || 'Chua_ro';
       const fullName = citizen.fullName || citizen._id || 'Cong_dan';
+      const cccd = citizen._id || rec.citizenId || '';
+      const birthDate = citizen.birthDate || '';
+      const scheduled = rec.scheduledDate || '';
 
-      const ext =
-        path.extname(primaryPhoto.path) ||
-        path.extname(primaryPhoto.fileName) ||
-        '.jpg';
+      if (isTattoo) {
+        const activeTattoos = (rec.tattooPhotos || [])
+          .filter((p: any) => !p.deletedAt && p.path)
+          .sort((a: any, b: any) => {
+            const sDiff = (Number(a.slotIndex) || 1) - (Number(b.slotIndex) || 1);
+            if (sDiff !== 0) return sDiff;
+            return (
+              new Date(a.capturedAt || 0).getTime() -
+              new Date(b.capturedAt || 0).getTime()
+            );
+          });
 
-      const baseName = `${cleanPart(stt)} - ${cleanPart(recVillage)} - ${cleanPart(fullName)}`;
-      let finalName = `${baseName}${ext}`;
-      let counter = 1;
-      while (usedNames.has(finalName.toLowerCase())) {
-        finalName = `${baseName} (${counter})${ext}`;
-        counter++;
+        for (let tIdx = 0; tIdx < activeTattoos.length; tIdx++) {
+          const tp = activeTattoos[tIdx];
+          const fullPath = path.resolve(this.storageRoot, tp.path);
+          if (!fs.existsSync(fullPath)) {
+            this.logger.warn(
+              `Tệp ảnh hình xăm không tồn tại trên ổ đĩa cho ảnh ${tp.id} tại ${fullPath}`,
+            );
+            continue;
+          }
+
+          const ext =
+            path.extname(tp.path) || path.extname(tp.fileName) || '.jpg';
+          const label = tp.label || `Hình xăm ${tp.slotIndex || tIdx + 1}`;
+          const baseName = renderBaseName({
+            stt,
+            village: recVillage,
+            fullName,
+            cccd,
+            birthDate,
+            date: scheduled,
+            label,
+            photoIndex: tIdx + 1,
+          });
+
+          let finalName = `${baseName}${ext}`;
+          let counter = 1;
+          while (usedNames.has(finalName.toLowerCase())) {
+            finalName = `${baseName} (${counter})${ext}`;
+            counter++;
+          }
+          usedNames.add(finalName.toLowerCase());
+
+          photoItems.push({
+            filePath: fullPath,
+            entryName: finalName,
+          });
+        }
+      } else {
+        const activePhotos = (rec.photos || []).filter((p: any) => !p.deletedAt);
+        if (activePhotos.length === 0) continue;
+
+        const primaryPhoto =
+          activePhotos.find((p: any) => p.isPrimary) || activePhotos[0];
+        const fullPath = path.resolve(this.storageRoot, primaryPhoto.path);
+
+        if (!fs.existsSync(fullPath)) {
+          this.logger.warn(
+            `Tệp ảnh không tồn tại trên ổ đĩa cho ảnh ${primaryPhoto.id} tại ${fullPath}`,
+          );
+          continue;
+        }
+
+        const ext =
+          path.extname(primaryPhoto.path) ||
+          path.extname(primaryPhoto.fileName) ||
+          '.jpg';
+
+        const baseName = renderBaseName({
+          stt,
+          village: recVillage,
+          fullName,
+          cccd,
+          birthDate,
+          date: scheduled,
+          label: 'Anh_kham',
+          photoIndex: 1,
+        });
+
+        let finalName = `${baseName}${ext}`;
+        let counter = 1;
+        while (usedNames.has(finalName.toLowerCase())) {
+          finalName = `${baseName} (${counter})${ext}`;
+          counter++;
+        }
+        usedNames.add(finalName.toLowerCase());
+
+        photoItems.push({
+          filePath: fullPath,
+          entryName: finalName,
+        });
       }
-      usedNames.add(finalName.toLowerCase());
-
-      photoItems.push({
-        filePath: fullPath,
-        entryName: finalName,
-      });
     }
 
     if (photoItems.length === 0) {
       throw new BadRequestException(
         targetCccds.length > 0
-          ? 'Không tìm thấy ảnh của các công dân theo danh sách CCCD đã nhập.'
+          ? isTattoo
+            ? 'Không tìm thấy ảnh hình xăm của các công dân theo danh sách CCCD đã nhập.'
+            : 'Không tìm thấy ảnh của các công dân theo danh sách CCCD đã nhập.'
+          : isTattoo
+          ? 'Không tìm thấy hồ sơ nào có ảnh hình xăm để xuất file ZIP.'
           : 'Không tìm thấy hồ sơ nào có ảnh để xuất file ZIP.',
       );
     }
 
     const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const zipFileName = `Anh_cong_dan_${dateStr}.zip`;
+    const zipFileName = isTattoo
+      ? `Anh_hinh_xam_${dateStr}.zip`
+      : `Anh_cong_dan_${dateStr}.zip`;
 
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader(
