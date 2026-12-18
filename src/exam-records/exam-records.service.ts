@@ -1840,17 +1840,29 @@ export class ExamRecordsService extends AbstractService<ExamRecord> {
         : defaultTemplate;
 
     const renderBaseName = (vars: Record<string, any>) => {
-      const rendered = activeTemplate
-        .replace(/\{stt\}/gi, cleanPart(vars.stt))
-        .replace(/\{village\}/gi, cleanPart(vars.village))
-        .replace(/\{fullName\}/gi, cleanPart(vars.fullName))
-        .replace(/\{cccd\}/gi, cleanPart(vars.cccd))
-        .replace(/\{birthDate\}/gi, cleanPart(vars.birthDate))
-        .replace(/\{date\}/gi, cleanPart(vars.date))
-        .replace(/\{label\}/gi, cleanPart(vars.label))
-        .replace(/\{photoIndex\}/gi, cleanPart(vars.photoIndex));
-      const sanitized = cleanPart(rendered).replace(/\s+/g, ' ').trim();
-      return sanitized || cleanPart(vars.cccd) || 'photo';
+      const segments = activeTemplate
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((seg) => {
+          const rendered = seg
+            .replace(/\{stt\}/gi, cleanPart(vars.stt))
+            .replace(/\{village\}/gi, cleanPart(vars.village))
+            .replace(/\{fullName\}/gi, cleanPart(vars.fullName))
+            .replace(/\{cccd\}/gi, cleanPart(vars.cccd))
+            .replace(/\{birthDate\}/gi, cleanPart(vars.birthDate))
+            .replace(/\{date\}/gi, cleanPart(vars.date))
+            .replace(/\{label\}/gi, cleanPart(vars.label))
+            .replace(/\{photoIndex\}/gi, cleanPart(vars.photoIndex));
+          return cleanPart(rendered)
+            .replace(/\s+/g, ' ')
+            .replace(/^\.+$/, '')
+            .trim();
+        })
+        .filter((seg) => seg && seg !== '.' && seg !== '..');
+
+      return segments.length > 0
+        ? segments.join('/')
+        : cleanPart(vars.cccd) || 'photo';
     };
 
     const photoItems: { filePath: string; entryName: string }[] = [];
